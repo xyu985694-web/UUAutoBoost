@@ -1,0 +1,13 @@
+# Local user configuration
+config.json
+config.json.tmp
+
+# Compiled artifacts (built via build.ps1 / distributed via GitHub Releases)
+UUAutoBoost.exe
+*.old.exe
+*.pdb
+app.ico
+
+# Local scratch & summary docs
+源码汇总.md
+.vs/
