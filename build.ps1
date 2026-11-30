@@ -106,6 +106,18 @@ $wpfDir = Join-Path $fwDir "WPF"
 $csc = Join-Path $fwDir "csc.exe"
 
 $outExe = Join-Path $PSScriptRoot "UUAutoBoost.exe"
+$oldExe = Join-Path $PSScriptRoot "UUAutoBoost.old.exe"
+if (Test-Path $oldExe) {
+    Remove-Item $oldExe -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path $outExe) {
+    try {
+        [System.IO.File]::OpenWrite($outExe).Close()
+    } catch {
+        Move-Item -Path $outExe -Destination $oldExe -Force
+        Write-Host "Moved running executable to $oldExe so the new build can be written."
+    }
+}
 $manifest = Join-Path $PSScriptRoot "app.manifest"
 $sources = Get-ChildItem -Path (Join-Path $PSScriptRoot "src") -Filter "*.cs" | ForEach-Object { $_.FullName }
 

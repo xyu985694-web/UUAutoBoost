@@ -67,7 +67,7 @@ namespace UUAutoBoost
 
         public async Task<UuCommandResult<UuDoctorInfo>> DoctorAsync()
         {
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json doctor", 10000);
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json doctor", 30000);
             UuCommandResult<UuDoctorInfo> result = new UuCommandResult<UuDoctorInfo>();
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
@@ -95,7 +95,7 @@ namespace UUAutoBoost
 
         internal async Task<UuCommandResult<string>> StartUuClientAsync(Func<bool> canRun)
         {
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json start", 15000, canRun);
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json start", 30000, canRun);
             UuCommandResult<string> result = new UuCommandResult<string>();
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
@@ -144,7 +144,7 @@ namespace UUAutoBoost
                 args.AppendFormat(" --zone \"{0}\" --server \"{1}\"", EscapeArg(zoneId), EscapeArg(serverId));
             }
 
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(args.ToString(), 20000, canRun);
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(args.ToString(), 30000, canRun);
             UuCommandResult<string> result = new UuCommandResult<string>();
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
@@ -167,7 +167,7 @@ namespace UUAutoBoost
                 ? "--json stop --all"
                 : string.Format("--json stop --id \"{0}\"", EscapeArg(gameId));
 
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(args, 15000, canRun);
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(args, 25000, canRun);
             UuCommandResult<string> result = new UuCommandResult<string>();
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
@@ -181,7 +181,7 @@ namespace UUAutoBoost
 
         public async Task<UuCommandResult<UuStatusSummary>> GetStatusAsync()
         {
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json status", 10000);
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json status", 25000);
             UuCommandResult<UuStatusSummary> result = new UuCommandResult<UuStatusSummary>();
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
