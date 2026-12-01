@@ -10,6 +10,7 @@ namespace UUAutoBoost
     {
         private static readonly TimeSpan StartConfirmationTime = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan StartRetryDelay = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan BusyRetryDelay = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan StopRetryDelay = TimeSpan.FromSeconds(5);
         private const double VisibleDoctorIntervalSeconds = 25.0;
         private const double HiddenDoctorIntervalSeconds = 60.0;
@@ -698,12 +699,15 @@ namespace UUAutoBoost
             }
             else
             {
+                bool isBusy = IsUuBusyError(result.ErrorCode, result.ErrorMessage);
+                TimeSpan retryDelay = isBusy ? BusyRetryDelay : StartRetryDelay;
+                int retrySeconds = (int)retryDelay.TotalSeconds;
                 string shortErr = FormatShortError(result.ErrorCode, result.ErrorMessage);
                 session.LastFailureReason = shortErr;
-                session.StartRetryAt = DateTime.UtcNow + StartRetryDelay;
+                session.StartRetryAt = DateTime.UtcNow + retryDelay;
                 session.Phase = GameBoostPhase.Cooldown;
-                session.Message = shortErr + "（30s 后重试）";
-                EmitLog(string.Format("启动 {0} 加速失败：[{1}] {2}（30 秒后重试）", rule.DisplayName, result.ErrorCode, result.ErrorMessage));
+                session.Message = string.Format("{0}（{1}s 后重试）", shortErr, retrySeconds);
+                EmitLog(string.Format("启动 {0} 加速失败：{1}（{2} 秒后重试）", rule.DisplayName, shortErr, retrySeconds));
             }
         }
 
@@ -812,30 +816,46 @@ namespace UUAutoBoost
                     publish();
                     return false;
                 }
-                if (!result.Success)
+
+                bool launchedDespiteTimeout = !result.Success
+                    && result.ErrorCode == "TIMEOUT"
+                    && UuEnvironment.IsUuRunningFast();
+
+                if (!result.Success && !launchedDespiteTimeout)
                 {
+                    session.Phase = GameBoostPhase.Idle;
                     session.Message = FormatShortError(result.ErrorCode, result.ErrorMessage);
-                    EmitLog(string.Format("启动 UU 加速器失败：[{0}] {1}", result.ErrorCode, result.ErrorMessage));
+                    EmitLog(string.Format("启动 UU 加速器失败：[{0}] {1}", result.ErrorCode, session.Message));
                     publish();
                     return false;
                 }
 
-                for (int attempt = 0; attempt < 10; attempt++)
+                if (await WaitForUuServiceReadyAsync(session, publish, canRun, token, 60))
                 {
-                    try { await Task.Delay(2000, token); }
-                    catch (TaskCanceledException) { return false; }
-                    if (canRun != null && !canRun())
-                    {
-                        return false;
-                    }
-                    await RefreshDoctorOnlyAsync();
-                    if (IsUuReady())
-                    {
-                        EmitLog("UU 加速器已启动并就绪");
-                        return true;
-                    }
+                    EmitLog("UU 加速器已启动并就绪");
+                    return true;
                 }
-                session.Message = "UU 启动超时，等待重试";
+                if (canRun != null && !canRun())
+                {
+                    return false;
+                }
+                session.Message = "UU 启动等待超时，稍后重试";
+            }
+            else if (status == "service_unavailable")
+            {
+                session.Phase = GameBoostPhase.StartingUu;
+                session.Message = "UU 正在初始化服务，请稍候...";
+                publish();
+                if (await WaitForUuServiceReadyAsync(session, publish, canRun, token, 35))
+                {
+                    EmitLog("UU 加速器服务已就绪");
+                    return true;
+                }
+                if (canRun != null && !canRun())
+                {
+                    return false;
+                }
+                session.Message = "UU 服务暂不可用，等待重试";
             }
             else if (status == "not_running")
             {
@@ -845,10 +865,6 @@ namespace UUAutoBoost
             {
                 session.Message = "未检测到 UU 加速器";
             }
-            else if (status == "service_unavailable")
-            {
-                session.Message = "UU 服务暂不可用，等待重试";
-            }
             else
             {
                 session.Message = string.IsNullOrEmpty(LastDoctorError) ? "无法连接 UU" : LastDoctorError;
@@ -857,6 +873,81 @@ namespace UUAutoBoost
             session.Phase = GameBoostPhase.Idle;
             EmitLog(string.Format("暂时无法为 {0} 启动加速：{1}", gameName, session.Message));
             publish();
+            return false;
+        }
+
+        private async Task<bool> WaitForUuServiceReadyAsync(BoostSession session, Action publish,
+            Func<bool> canRun, CancellationToken token, int maxWaitSeconds)
+        {
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            bool settledAfterPortOpen = false;
+            DateTime lastDoctorProbeUtc = DateTime.MinValue;
+
+            while (sw.Elapsed.TotalSeconds < maxWaitSeconds)
+            {
+                try { await Task.Delay(1000, token); }
+                catch (TaskCanceledException) { return false; }
+
+                if (canRun != null && !canRun())
+                {
+                    return false;
+                }
+
+                HashSet<string> procs = ProcessScanner.GetRunningProcessNames();
+                bool updating = procs.Contains("update");
+                string nextMsg = updating ? "UU 加速器正在更新，等待就绪..." : "正在等待 UU 服务就绪...";
+                if (session.Message != nextMsg)
+                {
+                    session.Message = nextMsg;
+                    publish();
+                }
+
+                if (!UuEnvironment.IsMainUuProcessRunning(procs))
+                {
+                    if (!UuEnvironment.IsUuRunningFast(procs) && !updating && sw.Elapsed.TotalSeconds >= 8.0)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                bool? hasPort = UuEnvironment.HasUuClientListeningPort();
+                bool shouldProbeDoctor = false;
+
+                if (hasPort.HasValue && hasPort.Value)
+                {
+                    if (!settledAfterPortOpen)
+                    {
+                        settledAfterPortOpen = true;
+                        try { await Task.Delay(800, token); }
+                        catch (TaskCanceledException) { return false; }
+                        if (canRun != null && !canRun())
+                        {
+                            return false;
+                        }
+                        shouldProbeDoctor = true;
+                    }
+                    else if ((DateTime.UtcNow - lastDoctorProbeUtc).TotalSeconds >= 3.0)
+                    {
+                        shouldProbeDoctor = true;
+                    }
+                }
+                else if (sw.Elapsed.TotalSeconds >= 12.0 && (DateTime.UtcNow - lastDoctorProbeUtc).TotalSeconds >= 8.0)
+                {
+                    shouldProbeDoctor = true;
+                }
+
+                if (shouldProbeDoctor)
+                {
+                    lastDoctorProbeUtc = DateTime.UtcNow;
+                    await RefreshDoctorOnlyAsync();
+                    if (IsUuReady())
+                    {
+                        return true;
+                    }
+                }
+            }
+
             return false;
         }
 
@@ -1000,9 +1091,27 @@ namespace UUAutoBoost
             return string.Join(" · ", parts);
         }
 
+        private static bool IsUuBusyError(string code, string message)
+        {
+            if (code == "UU_BUSY")
+            {
+                return true;
+            }
+            if (!string.IsNullOrEmpty(message))
+            {
+                if (message.IndexOf("UU is busy", StringComparison.OrdinalIgnoreCase) >= 0
+                    || message.IndexOf("open dialogs", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private static string FormatShortError(string code, string message)
         {
-            if (code == "UU_BUSY") return "UU 正忙（请关闭 UU 弹窗）";
+            if (IsUuBusyError(code, message)) return "UU 有弹窗未关闭，请先关闭 UU 弹窗";
+            if (code == "UAC_CANCELLED") return "已取消 UAC 授权（建议在设置开启最高权限自启）";
             if (code == "UU_NOT_RUNNING") return "UU 未运行";
             if (code == "UU_NOT_INSTALLED") return "未安装 UU 加速器";
             if (code == "SERVICE_UNAVAILABLE") return "UU 本地服务不可用";

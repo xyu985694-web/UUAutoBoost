@@ -2,12 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace UUAutoBoost
 {
     public class AppConfig
     {
+        private static readonly object SaveLock = new object();
         private volatile bool _autoStartUu;
         private volatile bool _autoStopOnExit;
         private volatile bool _monitoringEnabled;
@@ -92,56 +94,82 @@ namespace UUAutoBoost
 
         public void Save()
         {
-            string path = GetConfigPath();
-            string tempPath = path + ".tmp";
-            string formatted;
-            lock (Games)
+            lock (SaveLock)
             {
-                JavaScriptSerializer serializer = new JavaScriptSerializer();
-                string raw = serializer.Serialize(this);
-                formatted = JsonFormatter.PrettyPrint(raw);
+                string error;
+                TryWriteConfig(this, out error);
             }
+        }
 
-            UTF8Encoding utf8NoBom = new UTF8Encoding(false);
-            for (int attempt = 0; attempt < 3; attempt++)
+        public bool TrySaveTimingSettings(int pollIntervalSeconds, int exitDelaySeconds, out string error)
+        {
+            lock (SaveLock)
             {
-                try
+                AppConfig updated = (AppConfig)MemberwiseClone();
+                updated.PollIntervalSeconds = pollIntervalSeconds;
+                updated.ExitDelaySeconds = exitDelaySeconds;
+                if (!TryWriteConfig(updated, out error))
                 {
-                    File.WriteAllText(tempPath, formatted, utf8NoBom);
-                    if (File.Exists(path))
-                    {
-                        File.Copy(tempPath, path, true);
-                        try { File.Delete(tempPath); } catch { }
-                    }
-                    else
-                    {
-                        File.Move(tempPath, path);
-                    }
-                    return;
+                    return false;
                 }
-                catch (IOException)
+
+                PollIntervalSeconds = pollIntervalSeconds;
+                ExitDelaySeconds = exitDelaySeconds;
+                return true;
+            }
+        }
+
+        private static bool TryWriteConfig(AppConfig config, out string error)
+        {
+            error = "";
+            string path = GetConfigPath();
+            string tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                string formatted;
+                lock (config.Games)
                 {
-                    if (attempt < 2)
-                    {
-                        System.Threading.Thread.Sleep(60);
-                        continue;
-                    }
-                    try { File.WriteAllText(path, formatted, utf8NoBom); } catch { }
+                    JavaScriptSerializer serializer = new JavaScriptSerializer();
+                    formatted = JsonFormatter.PrettyPrint(serializer.Serialize(config));
                 }
-                catch (UnauthorizedAccessException)
+
+                UTF8Encoding utf8NoBom = new UTF8Encoding(false);
+                for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    if (attempt < 2)
+                    try
                     {
-                        System.Threading.Thread.Sleep(60);
-                        continue;
+                        File.WriteAllText(tempPath, formatted, utf8NoBom);
+                        if (File.Exists(path))
+                        {
+                            File.Replace(tempPath, path, null);
+                        }
+                        else
+                        {
+                            File.Move(tempPath, path);
+                        }
+                        error = "";
+                        return true;
                     }
-                    try { File.WriteAllText(path, formatted, utf8NoBom); } catch { }
-                }
-                catch
-                {
-                    break;
+                    catch (IOException ex)
+                    {
+                        error = ex.Message;
+                    }
+                    catch (UnauthorizedAccessException ex)
+                    {
+                        error = ex.Message;
+                    }
+                    if (attempt < 2) Thread.Sleep(100 * (attempt + 1));
                 }
             }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            finally
+            {
+                try { File.Delete(tempPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+            return false;
         }
     }
 

@@ -1,6 +1,7 @@
 # Local user configuration
 config.json
 config.json.tmp
+config.json.*.tmp
 
 # Compiled artifacts (built via build.ps1 / distributed via GitHub Releases)
 UUAutoBoost.exe

@@ -1,6 +1,8 @@
 using System;
 using System.Reflection;
 using System.Runtime;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
@@ -8,8 +10,8 @@ using System.Windows.Threading;
 [assembly: AssemblyTitle("UU 自动加速助手")]
 [assembly: AssemblyDescription("自动检测指定游戏进程并调用网易 UU 加速器自动加速")]
 [assembly: AssemblyProduct("UUAutoBoost")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace UUAutoBoost
 {
@@ -23,6 +25,7 @@ namespace UUAutoBoost
         {
             bool selfTest = false;
             bool startMinimizedArg = false;
+            bool waitRestartArg = false;
 
             if (args != null)
             {
@@ -37,6 +40,10 @@ namespace UUAutoBoost
                     {
                         selfTest = true;
                     }
+                    else if (a == "--restart")
+                    {
+                        waitRestartArg = true;
+                    }
                 }
             }
 
@@ -47,8 +54,9 @@ namespace UUAutoBoost
                 return RunSelfTest();
             }
 
-            bool createdNew;
-            using (Mutex singleMutex = new Mutex(true, MutexName, out createdNew))
+            bool createdNew = false;
+            Mutex singleMutex = AcquireSingleInstanceMutex(waitRestartArg, out createdNew);
+            using (singleMutex)
             {
                 if (!createdNew)
                 {
@@ -64,7 +72,7 @@ namespace UUAutoBoost
                     return 0;
                 }
 
-                using (EventWaitHandle activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName))
+                using (EventWaitHandle activateEvent = CreateCrossElevationWakeEvent())
                 {
                     Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
 
@@ -118,6 +126,46 @@ namespace UUAutoBoost
             }
         }
 
+        private static Mutex AcquireSingleInstanceMutex(bool waitForPrevious, out bool createdNew)
+        {
+            int maxAttempts = waitForPrevious ? 25 : 1;
+            for (int i = 0; i < maxAttempts; i++)
+            {
+                Mutex m = new Mutex(true, MutexName, out createdNew);
+                if (createdNew || i == maxAttempts - 1)
+                {
+                    return m;
+                }
+                m.Dispose();
+                Thread.Sleep(150);
+            }
+            return new Mutex(true, MutexName, out createdNew);
+        }
+
+        private static EventWaitHandle CreateCrossElevationWakeEvent()
+        {
+            try
+            {
+                EventWaitHandleSecurity sec = new EventWaitHandleSecurity();
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    if (id.User != null)
+                    {
+                        sec.AddAccessRule(new EventWaitHandleAccessRule(
+                            id.User,
+                            EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize,
+                            AccessControlType.Allow));
+                    }
+                }
+                bool created;
+                return new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName, out created, sec);
+            }
+            catch
+            {
+                return new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+            }
+        }
+
         private static void ConfigureLowFootprintRuntime()
         {
             try
@@ -138,11 +186,14 @@ namespace UUAutoBoost
             GameMonitor testMon = new GameMonitor(testCfg, testClient);
             testMon.LogAdded += testLogs.Add;
 
-            // Verify process scanning, tray, window and dialogs construct cleanly on the STA thread.
+            // Verify process scanning, UU probe, tray, window and dialogs construct cleanly on the STA thread.
             if (ProcessScanner.GetRunningProcessNames().Count == 0)
             {
                 return 2;
             }
+            UuEnvironment.DetectInstallDirectory();
+            UuEnvironment.IsUuRunningFast();
+            UuEnvironment.HasUuClientListeningPort();
             TrayController testTray = new TrayController(testCfg, testClient, testMon, testLogs);
             MainWindow testWin = new MainWindow(testCfg, testClient, testMon, testLogs, testTray);
             AddEditDialog testAdd = new AddEditDialog(null, testClient, null);

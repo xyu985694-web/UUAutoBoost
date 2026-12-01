@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
 
@@ -43,6 +44,7 @@ namespace UUAutoBoost
         // Settings controls
         private TextBox _pollIntervalBox;
         private TextBox _exitDelayBox;
+        private TextBlock _timingSaveError;
         private CheckBox _autoStartUuToggle;
         private CheckBox _autoStopExitToggle;
         private CheckBox _autoStartWinToggle;
@@ -83,6 +85,7 @@ namespace UUAutoBoost
 
             // The window is destroyed (not hidden) when closed to the tray. Unhook every
             // long-lived event so the whole visual tree can be garbage-collected.
+            Closing += delegate { SaveNumericSettings(false, true); };
             Closed += delegate
             {
                 _closed = true;
@@ -354,11 +357,29 @@ namespace UUAutoBoost
             Button saveTimingBtn = UiTheme.CreatePrimaryButton("应用时间参数", new Thickness(16, 8, 16, 8));
             saveTimingBtn.VerticalAlignment = VerticalAlignment.Bottom;
             saveTimingBtn.Margin = new Thickness(12, 0, 0, 0);
-            saveTimingBtn.Click += delegate { SaveNumericSettings(); };
+            saveTimingBtn.Click += delegate { SaveNumericSettings(true); };
             Grid.SetColumn(saveTimingBtn, 3);
             timingRow.Children.Add(saveTimingBtn);
 
+            timingRow.IsKeyboardFocusWithinChanged += delegate
+            {
+                if (!timingRow.IsKeyboardFocusWithin && !_closed) SaveNumericSettings(false);
+            };
+            timingRow.PreviewKeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.Key == Key.Enter && (_pollIntervalBox.IsKeyboardFocused || _exitDelayBox.IsKeyboardFocused))
+                {
+                    e.Handled = true;
+                    SaveNumericSettings(true);
+                }
+            };
+
             autoStack.Children.Add(timingRow);
+            _timingSaveError = UiTheme.CreateLabel("", 12, UiTheme.AccentAmber, FontWeights.Normal);
+            _timingSaveError.Margin = new Thickness(0, 6, 0, 0);
+            _timingSaveError.TextWrapping = TextWrapping.Wrap;
+            _timingSaveError.Visibility = Visibility.Collapsed;
+            autoStack.Children.Add(_timingSaveError);
             autoCard.Child = autoStack;
             stack.Children.Add(autoCard);
 
@@ -370,7 +391,56 @@ namespace UUAutoBoost
             _autoStartWinToggle = UiTheme.CreateToggleSwitch(StartupManager.IsAutoStartEnabled());
             _autoStartWinToggle.Checked += delegate { ToggleWindowsAutoStart(true); };
             _autoStartWinToggle.Unchecked += delegate { ToggleWindowsAutoStart(false); };
-            sysStack.Children.Add(CreateSettingToggleRow("开机自动启动", "登录 Windows 时自动在后台静默启动并驻留系统托盘", _autoStartWinToggle));
+            sysStack.Children.Add(CreateSettingToggleRow("开机自动启动（最高权限计划任务 · 免弹 UAC）", "通过 Windows 任务计划程序在登录时以最高权限静默启动到托盘，后续自动拉起 UU 加速器不再弹出 UAC", _autoStartWinToggle));
+
+            // Privilege status + one-click elevated restart row
+            bool isAdmin = StartupManager.IsRunningAsAdministrator();
+            Border privRowBorder = new Border
+            {
+                BorderBrush = UiTheme.BorderSubtle,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(0, 12, 0, 12)
+            };
+            Grid privRow = new Grid();
+            privRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            privRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel privTexts = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
+            privTexts.Children.Add(UiTheme.CreateLabel(
+                isAdmin ? "当前运行权限：管理员（拉起 UU 免弹 UAC）" : "当前运行权限：普通用户（拉起 UU 时系统会弹 UAC）",
+                13.5,
+                isAdmin ? UiTheme.AccentMint : UiTheme.AccentAmber,
+                FontWeights.SemiBold));
+            TextBlock privSub = UiTheme.CreateLabel(
+                isAdmin ? "已具备管理员权限，检测到游戏启动时可直接无弹窗拉起 UU 加速器。" : "开启上方「开机自动启动」后下次开机自动生效；也可点击右侧按钮立即切换为管理员权限运行。",
+                11.5, UiTheme.TextMuted, FontWeights.Normal);
+            privSub.TextWrapping = TextWrapping.Wrap;
+            privSub.Margin = new Thickness(0, 3, 0, 0);
+            privTexts.Children.Add(privSub);
+            Grid.SetColumn(privTexts, 0);
+            privRow.Children.Add(privTexts);
+
+            if (!isAdmin)
+            {
+                Button elevateBtn = UiTheme.CreateSecondaryButton("以管理员权限重启", new Thickness(12, 6, 12, 6));
+                elevateBtn.VerticalAlignment = VerticalAlignment.Center;
+                elevateBtn.Click += delegate
+                {
+                    string err;
+                    if (StartupManager.TryRestartAsAdministrator(out err))
+                    {
+                        _tray.ExitApplication();
+                    }
+                    else if (!string.IsNullOrEmpty(err))
+                    {
+                        MessageBox.Show(this, err, "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }
+                };
+                Grid.SetColumn(elevateBtn, 1);
+                privRow.Children.Add(elevateBtn);
+            }
+            privRowBorder.Child = privRow;
+            sysStack.Children.Add(privRowBorder);
 
             _startMinToggle = UiTheme.CreateToggleSwitch(_config.StartMinimized);
             _startMinToggle.Checked += delegate { OnSettingsToggleChanged(); };
@@ -910,27 +980,43 @@ namespace UUAutoBoost
             _config.Save();
         }
 
-        private void SaveNumericSettings()
+        private void SaveNumericSettings(bool showConfirmation, bool closing = false)
         {
+            if (_pollIntervalBox == null || _exitDelayBox == null) return;
+
             int poll;
             if (!int.TryParse((_pollIntervalBox.Text ?? "").Trim(), out poll) || poll < 1 || poll > 60)
             {
-                MessageBox.Show(this, "扫描间隔请输入 1 到 60 之间的整数秒。", "参数提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (showConfirmation)
+                    MessageBox.Show(this, "扫描间隔请输入 1 到 60 之间的整数秒。", "参数提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
             int delay;
             if (!int.TryParse((_exitDelayBox.Text ?? "").Trim(), out delay) || delay < 0 || delay > 600)
             {
-                MessageBox.Show(this, "退出延迟秒数请输入 0 到 600 之间的整数秒。", "参数提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (showConfirmation)
+                    MessageBox.Show(this, "退出延迟秒数请输入 0 到 600 之间的整数秒。", "参数提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
-            _config.PollIntervalSeconds = poll;
-            _config.ExitDelaySeconds = delay;
-            _config.Save();
+            _timingSaveError.Visibility = Visibility.Collapsed;
+            if (!showConfirmation && poll == _config.PollIntervalSeconds && delay == _config.ExitDelaySeconds) return;
+
+            string error;
+            if (!_config.TrySaveTimingSettings(poll, delay, out error))
+            {
+                _timingSaveError.Text = "时间参数保存失败。请稍后点击「应用时间参数」重试。";
+                _timingSaveError.Visibility = Visibility.Visible;
+                _logs.AddMessage("时间参数保存失败：" + error);
+                if (showConfirmation || closing)
+                    MessageBox.Show(this, "时间参数保存失败，下次启动仍会使用上次保存的参数。\n\n" + error, "保存失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             _logs.Add(string.Format("[{0}] 已更新参数：扫描间隔 {1}s，退出延迟停止 {2}s", DateTime.Now.ToString("HH:mm:ss"), poll, delay));
-            MessageBox.Show(this, "时间参数已保存并生效。", "已保存", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (showConfirmation)
+                MessageBox.Show(this, "时间参数已保存并生效。", "已保存", MessageBoxButton.OK, MessageBoxImage.Information);
         }
 
         private void ToggleWindowsAutoStart(bool enable)
@@ -946,7 +1032,28 @@ namespace UUAutoBoost
             }
             else
             {
-                _logs.Add(string.Format("[{0}] 开机自动启动已{1}", DateTime.Now.ToString("HH:mm:ss"), enable ? "开启" : "关闭"));
+                _logs.Add(string.Format("[{0}] 开机自动启动（任务计划程序）已{1}", DateTime.Now.ToString("HH:mm:ss"), enable ? "开启" : "关闭"));
+                if (enable && !StartupManager.IsRunningAsAdministrator())
+                {
+                    MessageBoxResult r = MessageBox.Show(
+                        this,
+                        "已创建免 UAC 高权限开机自启任务（下次登录 Windows 自动生效）。\n\n是否现在就以管理员权限重启本程序，立即生效免弹 UAC？",
+                        "设置成功",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Question);
+                    if (r == MessageBoxResult.Yes)
+                    {
+                        string restartErr;
+                        if (StartupManager.TryRestartAsAdministrator(out restartErr))
+                        {
+                            _tray.ExitApplication();
+                        }
+                        else if (!string.IsNullOrEmpty(restartErr))
+                        {
+                            MessageBox.Show(this, restartErr, "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                        }
+                    }
+                }
             }
         }
 

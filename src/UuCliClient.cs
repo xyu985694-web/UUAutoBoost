@@ -17,6 +17,7 @@ namespace UUAutoBoost
         private readonly SemaphoreSlim _cliLock = new SemaphoreSlim(1, 1);
         private string _configuredPath = "";
         private string _cachedResolvedPath = "";
+        private DateTime _uuSeenWithoutPortSinceUtc = DateTime.MinValue;
 
         public void SetConfiguredPath(string path)
         {
@@ -38,11 +39,13 @@ namespace UUAutoBoost
             }
 
             string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             string[] candidates = new string[]
             {
                 Path.Combine(baseDir, "uu-cli.exe"),
                 Path.Combine(baseDir, "bin", "uu-cli.exe"),
+                Path.Combine(appData, "Netease", "UU", "netease-uu-booster", "bin", "uu-cli.exe"),
                 Path.Combine(userProfile, ".gemini", "skills", "netease-uu-booster", "bin", "uu-cli.exe"),
                 Path.Combine(userProfile, ".codex", "skills", "netease-uu-booster", "bin", "uu-cli.exe"),
                 Path.Combine(userProfile, ".claude", "skills", "netease-uu-booster", "bin", "uu-cli.exe"),
@@ -67,7 +70,83 @@ namespace UUAutoBoost
 
         public async Task<UuCommandResult<UuDoctorInfo>> DoctorAsync()
         {
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json doctor", 30000);
+            if (!string.IsNullOrEmpty(ResolveCliPath()))
+            {
+                HashSet<string> runningProcs = ProcessScanner.GetRunningProcessNames();
+                string localInstallDir = UuEnvironment.DetectInstallDirectory();
+                if (!string.IsNullOrEmpty(localInstallDir))
+                {
+                    if (!UuEnvironment.IsUuRunningFast(runningProcs))
+                    {
+                        _uuSeenWithoutPortSinceUtc = DateTime.MinValue;
+                        UuCommandResult<UuDoctorInfo> fastStopped = new UuCommandResult<UuDoctorInfo>();
+                        fastStopped.Success = true;
+                        fastStopped.Data = new UuDoctorInfo
+                        {
+                            Installed = true,
+                            Running = false,
+                            Updating = false,
+                            ServiceAvailable = false,
+                            ServicePort = 0,
+                            InstallPath = localInstallDir,
+                            Status = "not_running"
+                        };
+                        return fastStopped;
+                    }
+
+                    if (!UuEnvironment.IsMainUuProcessRunning(runningProcs))
+                    {
+                        UuCommandResult<UuDoctorInfo> fastStarting = new UuCommandResult<UuDoctorInfo>();
+                        fastStarting.Success = true;
+                        fastStarting.Data = new UuDoctorInfo
+                        {
+                            Installed = true,
+                            Running = true,
+                            Updating = runningProcs.Contains("update"),
+                            ServiceAvailable = false,
+                            ServicePort = 0,
+                            InstallPath = localInstallDir,
+                            Status = "service_unavailable"
+                        };
+                        return fastStarting;
+                    }
+
+                    bool? hasPort = UuEnvironment.HasUuClientListeningPort();
+                    if (hasPort.HasValue)
+                    {
+                        if (hasPort.Value)
+                        {
+                            _uuSeenWithoutPortSinceUtc = DateTime.MinValue;
+                        }
+                        else
+                        {
+                            DateTime nowUtc = DateTime.UtcNow;
+                            if (_uuSeenWithoutPortSinceUtc == DateTime.MinValue)
+                            {
+                                _uuSeenWithoutPortSinceUtc = nowUtc;
+                            }
+                            if ((nowUtc - _uuSeenWithoutPortSinceUtc).TotalSeconds < 12.0)
+                            {
+                                UuCommandResult<UuDoctorInfo> waitingPort = new UuCommandResult<UuDoctorInfo>();
+                                waitingPort.Success = true;
+                                waitingPort.Data = new UuDoctorInfo
+                                {
+                                    Installed = true,
+                                    Running = true,
+                                    Updating = runningProcs.Contains("update"),
+                                    ServiceAvailable = false,
+                                    ServicePort = 0,
+                                    InstallPath = localInstallDir,
+                                    Status = "service_unavailable"
+                                };
+                                return waitingPort;
+                            }
+                        }
+                    }
+                }
+            }
+
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json doctor", 45000);
             UuCommandResult<UuDoctorInfo> result = new UuCommandResult<UuDoctorInfo>();
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
@@ -95,8 +174,81 @@ namespace UUAutoBoost
 
         internal async Task<UuCommandResult<string>> StartUuClientAsync(Func<bool> canRun)
         {
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json start", 30000, canRun);
             UuCommandResult<string> result = new UuCommandResult<string>();
+            if (canRun != null && !canRun())
+            {
+                result.ErrorCode = OperationCancelled;
+                return result;
+            }
+
+            if (UuEnvironment.IsUuRunningFast())
+            {
+                result.Success = true;
+                result.Data = "UU Booster is already running";
+                return result;
+            }
+
+            // Launch uu_launcher.exe directly instead of `uu-cli.exe --json start`.
+            // `uu-cli.exe --json start` scans closed ports for ~20s before launching and ~20s+ after launching,
+            // which routinely exceeds 30-40s on cold boot.
+            string launcherPath = UuEnvironment.FindLauncherExecutable(null);
+            if (!string.IsNullOrEmpty(launcherPath))
+            {
+                UuCommandResult<string> directResult = await Task.Run(delegate
+                {
+                    UuCommandResult<string> r = new UuCommandResult<string>();
+                    if (canRun != null && !canRun())
+                    {
+                        r.ErrorCode = OperationCancelled;
+                        return r;
+                    }
+                    try
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo();
+                        psi.FileName = launcherPath;
+                        psi.WorkingDirectory = Path.GetDirectoryName(launcherPath);
+                        psi.UseShellExecute = true;
+                        Process started = Process.Start(psi);
+                        if (started != null)
+                        {
+                            started.Dispose();
+                        }
+                        r.Success = true;
+                        r.Data = "UU Booster started";
+                        return r;
+                    }
+                    catch (System.ComponentModel.Win32Exception ex)
+                    {
+                        if (ex.NativeErrorCode == 1223)
+                        {
+                            r.Success = false;
+                            r.ErrorCode = "UAC_CANCELLED";
+                            r.ErrorMessage = "已取消 UAC 授权，未能启动 UU 加速器";
+                            return r;
+                        }
+                        r.Success = false;
+                        r.ErrorCode = "DIRECT_START_FAILED";
+                        r.ErrorMessage = ex.Message;
+                        return r;
+                    }
+                    catch (Exception ex)
+                    {
+                        r.Success = false;
+                        r.ErrorCode = "DIRECT_START_FAILED";
+                        r.ErrorMessage = ex.Message;
+                        return r;
+                    }
+                });
+
+                if (directResult.Success
+                    || directResult.ErrorCode == OperationCancelled
+                    || directResult.ErrorCode == "UAC_CANCELLED")
+                {
+                    return directResult;
+                }
+            }
+
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json start", 90000, canRun);
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
             result.ErrorMessage = raw.ErrorMessage;
@@ -109,15 +261,28 @@ namespace UUAutoBoost
 
         public async Task<UuCommandResult<List<UuGameItem>>> SearchGamesAsync(string keyword)
         {
+            UuCommandResult<List<UuGameItem>> fastFail;
+            if (TryFastFailWhenUuNotRunning(out fastFail))
+            {
+                fastFail.Data = new List<UuGameItem>();
+                return fastFail;
+            }
+
             string safe = EscapeArg(keyword);
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(string.Format("--json games --search \"{0}\"", safe), 15000);
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(string.Format("--json games --search \"{0}\"", safe), 30000);
             return ParseGamesResult(raw);
         }
 
         public async Task<UuCommandResult<UuGameItem>> GetGameDetailsAsync(string gameId)
         {
+            UuCommandResult<UuGameItem> fastFail;
+            if (TryFastFailWhenUuNotRunning(out fastFail))
+            {
+                return fastFail;
+            }
+
             string safe = EscapeArg(gameId);
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(string.Format("--json games --id \"{0}\"", safe), 15000);
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(string.Format("--json games --id \"{0}\"", safe), 30000);
             UuCommandResult<List<UuGameItem>> listRes = ParseGamesResult(raw);
             UuCommandResult<UuGameItem> result = new UuCommandResult<UuGameItem>();
             result.Success = listRes.Success;
@@ -137,6 +302,12 @@ namespace UUAutoBoost
 
         internal async Task<UuCommandResult<string>> StartBoostAsync(string gameId, string zoneId, string serverId, Func<bool> canRun)
         {
+            UuCommandResult<string> fastFail;
+            if (TryFastFailWhenUuNotRunning(out fastFail))
+            {
+                return fastFail;
+            }
+
             StringBuilder args = new StringBuilder();
             args.AppendFormat("--json start --id \"{0}\"", EscapeArg(gameId));
             if (!string.IsNullOrWhiteSpace(zoneId) && !string.IsNullOrWhiteSpace(serverId))
@@ -144,7 +315,7 @@ namespace UUAutoBoost
                 args.AppendFormat(" --zone \"{0}\" --server \"{1}\"", EscapeArg(zoneId), EscapeArg(serverId));
             }
 
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(args.ToString(), 30000, canRun);
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(args.ToString(), 60000, canRun);
             UuCommandResult<string> result = new UuCommandResult<string>();
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
@@ -163,11 +334,17 @@ namespace UUAutoBoost
 
         internal async Task<UuCommandResult<string>> StopBoostAsync(string gameId, Func<bool> canRun)
         {
+            UuCommandResult<string> fastFail;
+            if (TryFastFailWhenUuNotRunning(out fastFail))
+            {
+                return fastFail;
+            }
+
             string args = string.IsNullOrWhiteSpace(gameId)
                 ? "--json stop --all"
                 : string.Format("--json stop --id \"{0}\"", EscapeArg(gameId));
 
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(args, 25000, canRun);
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync(args, 30000, canRun);
             UuCommandResult<string> result = new UuCommandResult<string>();
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
@@ -181,7 +358,13 @@ namespace UUAutoBoost
 
         public async Task<UuCommandResult<UuStatusSummary>> GetStatusAsync()
         {
-            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json status", 25000);
+            UuCommandResult<UuStatusSummary> fastFail;
+            if (TryFastFailWhenUuNotRunning(out fastFail))
+            {
+                return fastFail;
+            }
+
+            UuCommandResult<Dictionary<string, object>> raw = await RunJsonAsync("--json status", 30000);
             UuCommandResult<UuStatusSummary> result = new UuCommandResult<UuStatusSummary>();
             result.Success = raw.Success;
             result.ErrorCode = raw.ErrorCode;
@@ -481,6 +664,26 @@ namespace UUAutoBoost
                 result.ErrorMessage = ex.Message;
                 return result;
             }
+        }
+
+        private bool TryFastFailWhenUuNotRunning<T>(out UuCommandResult<T> fastFail)
+        {
+            fastFail = null;
+            if (string.IsNullOrEmpty(ResolveCliPath()))
+            {
+                return false;
+            }
+            string installDir = UuEnvironment.DetectInstallDirectory();
+            if (!string.IsNullOrEmpty(installDir) && !UuEnvironment.IsUuRunningFast())
+            {
+                UuCommandResult<T> res = new UuCommandResult<T>();
+                res.Success = false;
+                res.ErrorCode = "UU_NOT_RUNNING";
+                res.ErrorMessage = "UU 加速器未运行，请先启动 UU 加速器";
+                fastFail = res;
+                return true;
+            }
+            return false;
         }
 
         private static string EscapeArg(string value)
